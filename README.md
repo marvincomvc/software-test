@@ -442,11 +442,113 @@ Adicionaria um status `FAILED` que permitisse reprocessar o mesmo dia, ou um end
 
 ## Tempo gasto
 
-_Estimativa de quanto tempo você dedicou e como dividiu esse tempo._
+Este projeto foi desenvolvido ao longo de **3 dias (~14 horas no total)**, com foco em cobertura completa dos
+requisitos, qualidade do código e documentação.
+
+---
+
+### Dia 1 — Leitura, arquitetura e domínio (~4h)
+
+- **Análise dos docs** (1h): leitura de `domain-glossary.md`, `processor-api-spec.md`, `architecture-notes.md` e dos
+  arquivos de exemplo — necessário para entender as regras de negócio antes de escrever qualquer linha de código
+- **Decisão de arquitetura** (30min): Clean Architecture com Hexagonal — domínio sem dependências de framework, ports
+  para Kafka e S3, repositórios como interfaces no domínio
+- **Camada de domínio** (1h): entidades `Transaction`, `ReconciliationRun`, `ReconciliationEntry`, enums
+  `ReconciliationCategory` e `RunStatus`, exceções específicas (`InvalidReferenceDateException`,
+  `DuplicateReconciliationRunException`), interfaces de repositório
+- **Casos de uso** (1h): `ReconcileSettlementsUseCase` com as regras completas — validação de `referenceDate`, janela de
+  7 dias, deduplicação de CSV, algoritmo de categorização, evento Kafka; `GetReconciliationRunUseCase` com filtros por
+  `category` e `merchantId`
+- **Parser CSV** (30min): implementação própria sem dependência externa, com suporte a aspas RFC-4180
+
+> **Resultado**: lógica de negócio completa e testável, sem dependências de infraestrutura.
+
+---
+
+### Dia 2 — Infraestrutura, testes e integração (~6h)
+
+- **Camada JPA** (1h): entidades `TransactionJpaEntity`, `ReconciliationRunJpaEntity`, `ReconciliationEntryJpaEntity`
+  com relacionamento `@OneToMany` lazy, mappers de/para domínio, repositórios Spring Data (`findByCreatedAtBetween`,
+  `existsByReferenceDate`)
+- **Migrations Liquibase** (1h): 6 changesets — criação das 3 tabelas, seed com os 20 registros de
+  `internal-transactions.json` (UUIDs determinísticos para idempotência), adição de `merchant_id` e `storage_key`
+- **Kafka** (1h): `KafkaReconciliationEventProducer` publicando `ReconciliationCompletedEvent` em
+  `settlement.reconciliation.events`; `KafkaConfig` com `ProducerFactory<String, Any>` explícito (necessário para
+  contornar conflito de tipos genéricos com a auto-configuração do Spring Boot 4)
+- **S3** (45min): `S3CsvStorageAdapter` armazenando CSV em `reconciliations/{referenceDate}/{fileName}`; `S3Config` com
+  endpoint override para LocalStack; bucket criado no `@PostConstruct` com fallback silencioso
+- **Testes unitários** (1h30): 47 testes com JUnit 5 + MockK cobrindo todos os cenários — categorias de reconciliação,
+  deduplicação, validações de `referenceDate`, alerta Kafka, storage S3, filtros de consulta, estatísticas
+- **Controller + exceções** (45min): `ReconciliationController` com os 3 endpoints, `GlobalExceptionHandler` mapeando
+  exceções de domínio para HTTP 400/409, `MockMvcBuilders.standaloneSetup` nos testes de integração
+
+> **Resultado**: 47 testes passando, todos os endpoints funcionando, infraestrutura completa.
+
+---
+
+### Dia 3 — Refinamento, DevEx e documentação (~4h)
+
+- **Swagger / OpenAPI** (1h): `springdoc-openapi-starter-webmvc-ui` com `@Operation`, `@ApiResponses`, `@Parameter` e
+  `@Schema` em todos os endpoints e DTOs; `OpenApiConfig` com descrição das regras de negócio
+- **`start.sh`** (1h): script que sobe toda a infra Docker com healthchecks, aguarda cada serviço ficar saudável, cria
+  bucket S3 e tópico Kafka, compila e inicia a aplicação em background com logs e PID
+- **Correções de bugs** (1h): `LazyInitializationException` nos endpoints de consulta (corrigido com
+  `@Transactional(readOnly = true)` nos repositórios); precisão da janela temporal (`23:59:59` →
+  `plusDays(1).minusNanos(1)` para capturar milissegundos finais do dia)
+- **README e revisão final** (1h): preenchimento de todas as seções obrigatórias do README com premissas, arquitetura,
+  documentação da API e considerações de produção
+
+> **Resultado**: projeto completo, documentado e pronto para avaliação.
+
+---
+
+### Resumo
+
+| Dia       | Foco principal                                                 | Horas    |
+|-----------|----------------------------------------------------------------|----------|
+| 1         | Leitura dos docs, arquitetura, domínio e casos de uso          | ~4h      |
+| 2         | JPA, migrations, Kafka, S3, testes (47 unitários + integração) | ~6h      |
+| 3         | Swagger, `start.sh`, correção de bugs, README                  | ~4h      |
+| **Total** |                                                                | **~14h** |
 
 ---
 
 ## Ferramentas de IA utilizadas
 
-_Quais ferramentas de IA você usou e para quê? Encorajamos o uso de IA — queremos entender como você a utiliza como
-ferramenta de trabalho._
+### Claude Code (Anthropic)
+
+Principal ferramenta de IA utilizada ao longo de todo o projeto, operada via CLI diretamente no terminal. O uso foi
+intencional e direcionado — cada prompt tinha um escopo definido, e o output era revisado antes de ser incorporado.
+
+#### Como foi utilizado
+
+**Domínio e casos de uso**
+Prompts descrevendo as regras do `domain-glossary.md` e da `processor-api-spec.md` para geração da camada de domínio:
+entidades, enums, exceções específicas e interfaces de repositório. O algoritmo de reconciliação (categorização, janela
+de 7 dias, tolerância de R$ 0,01) foi especificado via prompt com as regras exatas do glossário.
+
+**Testes unitários**
+Geração dos 47 testes com JUnit 5 + MockK, cobrindo os cenários definidos nos requisitos: cada categoria de
+reconciliação, deduplicação de CSV, validações de `referenceDate`, alerta Kafka por discrepância > 5%, comportamento do
+S3 com falha, filtros de consulta e estatísticas. Os testes foram usados como validação contínua da lógica implementada.
+
+**Infraestrutura Docker e `start.sh`**
+Auxílio na montagem do `docker-compose.yml` com Zookeeper, Kafka e LocalStack, incluindo a definição de `healthcheck`
+por serviço. O script `start.sh` foi gerado com suporte a detecção automática de `docker compose` vs `docker-compose`,
+verificação de containers via `docker inspect` e criação automatizada de bucket e tópico.
+
+**Documentação e Swagger**
+Geração das anotações `@Operation`, `@ApiResponses`, `@Parameter` e `@Schema` no controller e DTOs, com descriptions e
+exemplos baseados nos arquivos de spec do projeto. O `OpenApiConfig` com a descrição completa das regras de negócio
+também foi produzido com auxílio da ferramenta.
+
+**Validação dos requisitos**
+Ao final da implementação, um prompt de revisão cruzou cada item do README e dos docs (`domain-glossary.md`,
+`processor-api-spec.md`, `architecture-notes.md`) contra o que foi implementado — identificando a imprecisão no
+`windowEnd` (`23:59:59` vs `plusDays(1).minusNanos(1)`) e as seções do README que precisavam ser preenchidas.
+
+#### Postura de uso
+
+A IA foi usada como par de programação, não como substituto de raciocínio. Cada output foi lido, entendido e ajustado
+quando necessário — decisões arquiteturais (Clean Architecture, escolha de `@Transactional` vs `JOIN FETCH`,
+fire-and-forget no Kafka) foram tomadas com julgamento próprio.
