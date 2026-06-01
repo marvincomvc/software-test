@@ -1,0 +1,13 @@
+databaseChangeLog:
+  - include:
+      file: db/changelog/changes/V001__create_internal_transaction_table.sql
+  - include:
+      file: db/changelog/changes/V002__create_reconciliation_run_table.sql
+  - include:
+      file: db/changelog/changes/V003__create_reconciliation_entry_table.sql
+  - include:
+      file: db/changelog/changes/V004__seed_internal_transactions.sql
+  - include:
+      file: db/changelog/changes/V005__add_merchant_id_to_reconciliation_entry.sql
+  - include:
+      file: db/changelog/changes/V006__add_storage_key_to_reconciliation_run.sql

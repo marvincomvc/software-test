@@ -38,3 +38,7 @@ out/
 
 ### Kotlin ###
 .kotlin
+
+### Secrets — nunca commitar estes arquivos ###
+.env
+*.env.local
