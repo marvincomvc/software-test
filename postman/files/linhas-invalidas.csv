@@ -1,0 +1,6 @@
+transaction_id,merchant_id,amount,currency,settled_at,processor_reference,status
+a1b2c3d4-e5f6-7890-abcd-ef1234567890,MERCH_001,250.00,BRL,2025-03-15T10:30:00Z,PS-1,SETTLED
+tx-valor-ruim,MERCH_001,abc,BRL,2025-03-15T10:30:00Z,PS-2,SETTLED
+tx-data-ruim,MERCH_001,10.00,BRL,15/03/2025,PS-3,SETTLED
+tx-status-ruim,MERCH_001,10.00,BRL,2025-03-15T10:30:00Z,PS-4,PENDING
+tx-nao-existe,MERCH_009,99.90,BRL,2025-03-15T10:30:00Z,PS-5,SETTLED
