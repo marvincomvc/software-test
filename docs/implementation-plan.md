@@ -160,7 +160,7 @@ e o cliente consulta `GET /{runId}`. Executor dedicado com pool pequeno e fila l
 | 8 | Documentação: README com todas as seções | ✅ |
 | 8.1 | Refatoração: camadas MVC (interfaces + `impl/`), `domain/` por tipo, JPA → Spring JDBC, sem comentários | ✅ |
 | 8.2 | Logs SLF4J por nível (INFO marcos, DEBUG fluxo/chunks, WARN atenção, ERROR falhas) | ✅ |
-| 9 | Entrega: revisão final, PR do fork para `marvincomvc/software-test:main` | ⏳ |
+| 9 | Entrega: revisão final, PR do fork para `marvincomvc/software-test:main` ([marvincomvc/software-test#4](https://github.com/marvincomvc/software-test/pull/4)) | ✅ |
 
 Corte de escopo se faltar tempo (nessa ordem): Kafka real → teste de performance automatizado → listagem de runs.
 Nunca cortar: testes unitários, seed, as 4 funcionalidades, README.
