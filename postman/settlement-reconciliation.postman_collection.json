@@ -1,0 +1,875 @@
+{
+  "info": {
+    "_postman_id": "6b0f2a4e-3c1d-4f8e-9a2b-5d7c8e9f0a11",
+    "name": "Settlement Reconciliation",
+    "description": "Chamadas da API do Settlement Reconciliation Service, na ordem em que um cliente as faria, com asserções do resultado esperado para os arquivos de amostra.\n\n## Antes de rodar\n\n1. Suba o banco: `docker-compose up -d`.\n2. Suba a aplicação **com o profile `demo`**: `./gradlew bootRun --args='--spring.profiles.active=demo'`.\n   Sem ele, a `referenceDate=2025-03-15` das amostras é recusada com `400` pela regra dos 90 dias.\n3. Em **Settings → General → Working directory**, escolha a raiz deste repositório. Os uploads usam caminhos relativos a ela (`docs/sample-files/...` e `postman/files/...`), então não é preciso selecionar arquivo nenhum.\n   Sem esse ajuste, o Postman se recusa a ler os arquivos (`PPERM: insecure file access outside working directory` no Console), os uploads saem vazios e voltam `400`.\n\n## Como rodar\n\nAbra a collection no **Runner** e rode tudo na ordem. As pastas dependem umas das outras:\n`1. Fluxo principal` grava o `runId` usado pelas outras, então rode-a primeiro.\n\nAs requests de status reenviam a si mesmas (até 30 vezes, a cada 500 ms) enquanto o run estiver `RUNNING`.\nFora do Runner, basta clicar em Send de novo.\n\n## Variáveis\n\n| Variável | Uso |\n|---|---|\n| `baseUrl` | Endereço da aplicação (padrão `http://localhost:8080`) |\n| `referenceDate` | Data das amostras (`2025-03-15`) |\n| `runId` | Preenchida pelo upload do arquivo de exemplo |\n| `invalidRowsRunId` | Preenchida pelo upload com linhas inválidas |\n\nO envio de um arquivo com mais de 200 MB (`413`) e a consulta de um run em andamento (`409`) dependem de arquivos grandes e não estão aqui; veja o README.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:8080" },
+    { "key": "referenceDate", "value": "2025-03-15" },
+    { "key": "runId", "value": "" },
+    { "key": "invalidRowsRunId", "value": "" },
+    { "key": "pollAttempts", "value": "0" }
+  ],
+  "item": [
+    {
+      "name": "1. Fluxo principal",
+      "description": "Reconcilia `docs/sample-files/settlement-example.csv` contra as transações do seed e confere o resultado documentado em `docs/implementation-plan.md` §3: 13 MATCHED, 2 MISMATCHED, 0 UNRECONCILED_PROCESSOR, 5 UNRECONCILED_INTERNAL.",
+      "item": [
+        {
+          "name": "Health check",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"aplicação no ar\", function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.json().status).to.eql(\"UP\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/actuator/health",
+            "description": "Confirma que a aplicação subiu e que o banco está acessível."
+          }
+        },
+        {
+          "name": "Upload do arquivo de exemplo",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"202 Accepted\", function () {",
+                  "    pm.response.to.have.status(202);",
+                  "});",
+                  "",
+                  "pm.collectionVariables.set(\"pollAttempts\", \"0\");",
+                  "",
+                  "if (pm.response.code === 202) {",
+                  "    var body = pm.response.json();",
+                  "    pm.collectionVariables.set(\"runId\", body.id);",
+                  "    pm.test(\"header Location aponta para o run criado\", function () {",
+                  "        pm.expect(pm.response.headers.get(\"Location\")).to.include(\"/api/v1/reconciliations/\" + body.id);",
+                  "    });",
+                  "    pm.test(\"run criado com a referenceDate e a janela de 7 dias\", function () {",
+                  "        pm.expect(body.status).to.be.oneOf([\"RUNNING\", \"COMPLETED\"]);",
+                  "        pm.expect(body.referenceDate).to.eql(\"2025-03-15\");",
+                  "        pm.expect(body.windowStart).to.eql(\"2025-03-08T00:00:00Z\");",
+                  "        pm.expect(body.windowEnd).to.eql(\"2025-03-16T00:00:00Z\");",
+                  "    });",
+                  "} else {",
+                  "    pm.collectionVariables.unset(\"runId\");",
+                  "    pm.test(\"upload aceito (veja o detail: o arquivo foi enviado? a app subiu com o profile demo?)\", function () {",
+                  "        pm.expect.fail(\"status \" + pm.response.code + \": \" + pm.response.text());",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/v1/reconciliations",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                { "key": "file", "type": "file", "src": "docs/sample-files/settlement-example.csv" },
+                { "key": "referenceDate", "type": "text", "value": "{{referenceDate}}" }
+              ]
+            },
+            "description": "Envia o CSV e a `referenceDate`. A resposta é `202` porque a reconciliação roda em segundo plano; o header `Location` traz a URL do run e o `id` fica salvo em `runId`."
+          }
+        },
+        {
+          "name": "Status do run",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var body = pm.response.json();",
+                  "var attempts = Number(pm.collectionVariables.get(\"pollAttempts\") || 0);",
+                  "",
+                  "if (body.status === \"RUNNING\" && attempts < 30) {",
+                  "    pm.collectionVariables.set(\"pollAttempts\", String(attempts + 1));",
+                  "    postman.setNextRequest(pm.info.requestName);",
+                  "    setTimeout(function () {}, 500);",
+                  "} else {",
+                  "    pm.collectionVariables.set(\"pollAttempts\", \"0\");",
+                  "    pm.test(\"run COMPLETED\", function () {",
+                  "        pm.response.to.have.status(200);",
+                  "        pm.expect(body.status, \"ainda RUNNING: envie de novo\").to.eql(\"COMPLETED\");",
+                  "    });",
+                  "    pm.test(\"16 linhas lidas, 1 duplicada, nenhuma inválida\", function () {",
+                  "        pm.expect(body.totalRows).to.eql(16);",
+                  "        pm.expect(body.duplicateRows).to.eql(1);",
+                  "        pm.expect(body.invalidRows).to.eql(0);",
+                  "    });",
+                  "    pm.test(\"startedAt e finishedAt preenchidos\", function () {",
+                  "        pm.expect(body.startedAt).to.be.a(\"string\");",
+                  "        pm.expect(body.finishedAt).to.be.a(\"string\");",
+                  "        pm.expect(body.errorMessage).to.eql(null);",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/reconciliations/{{runId}}",
+            "description": "Acompanha o run até `COMPLETED`. `RUNNING` com `startedAt` nulo significa que está na fila; com `startedAt` preenchido, que está processando."
+          }
+        },
+        {
+          "name": "Listar runs",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var body = pm.response.json();",
+                  "pm.test(\"200 com uma página\", function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(body.page).to.eql(0);",
+                  "    pm.expect(body.size).to.eql(5);",
+                  "    pm.expect(body.content.length).to.be.at.most(5);",
+                  "});",
+                  "pm.test(\"o run recém-criado é o primeiro (mais recentes primeiro)\", function () {",
+                  "    pm.expect(body.content[0].id).to.eql(pm.collectionVariables.get(\"runId\"));",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/reconciliations?page=0&size=5",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "reconciliations"],
+              "query": [
+                { "key": "page", "value": "0" },
+                { "key": "size", "value": "5" }
+              ]
+            },
+            "description": "Lista os runs, dos mais recentes para os mais antigos. `page` começa em 0; `size` vai de 1 a 500."
+          }
+        },
+        {
+          "name": "Estatísticas",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var body = pm.response.json();",
+                  "",
+                  "pm.test(\"200\", function () {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "pm.test(\"13 MATCHED, 2 MISMATCHED, 0 UNRECONCILED_PROCESSOR, 5 UNRECONCILED_INTERNAL\", function () {",
+                  "    var counts = {};",
+                  "    body.byCategory.forEach(function (c) { counts[c.category] = c.count; });",
+                  "    pm.expect(counts).to.eql({ MATCHED: 13, MISMATCHED: 2, UNRECONCILED_PROCESSOR: 0, UNRECONCILED_INTERNAL: 5 });",
+                  "    pm.expect(body.totalTransactions).to.eql(20);",
+                  "});",
+                  "pm.test(\"35% de discrepância dispara o alerta (limite de 5%)\", function () {",
+                  "    pm.expect(body.discrepancyCount).to.eql(7);",
+                  "    pm.expect(body.discrepancyPercentage).to.eql(35);",
+                  "    pm.expect(body.alertThresholdPercentage).to.eql(5);",
+                  "    pm.expect(body.alertTriggered).to.eql(true);",
+                  "});",
+                  "pm.test(\"quebra por merchant\", function () {",
+                  "    var byMerchant = {};",
+                  "    body.byMerchant.forEach(function (m) { byMerchant[m.merchantId] = m.total; });",
+                  "    pm.expect(byMerchant).to.eql({ MERCH_001: 8, MERCH_002: 7, MERCH_003: 5 });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/reconciliations/{{runId}}/statistics",
+            "description": "Totais, percentuais e soma de valores por categoria, percentual de discrepância, `alertTriggered` e a quebra por merchant."
+          }
+        },
+        {
+          "name": "Resultados: MISMATCHED",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var body = pm.response.json();",
+                  "function byId(id) {",
+                  "    return body.content.filter(function (r) { return r.transactionId === id; })[0];",
+                  "}",
+                  "",
+                  "pm.test(\"2 transações divergentes\", function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(body.totalElements).to.eql(2);",
+                  "});",
+                  "pm.test(\"b4c5: valor fora da tolerância e linha duplicada no CSV\", function () {",
+                  "    var r = byId(\"b4c5d6e7-f8a9-0123-bcde-234567890bcd\");",
+                  "    pm.expect(r.reason).to.eql(\"AMOUNT_MISMATCH\");",
+                  "    pm.expect(r.amountDifference).to.eql(-50.01);",
+                  "    pm.expect(r.duplicateCount).to.eql(1);",
+                  "});",
+                  "pm.test(\"a3b4: REVERSED no processador, valores iguais\", function () {",
+                  "    var r = byId(\"a3b4c5d6-e7f8-9012-abcd-123456789abc\");",
+                  "    pm.expect(r.reason).to.eql(\"STATUS_MISMATCH\");",
+                  "    pm.expect(r.processorStatus).to.eql(\"REVERSED\");",
+                  "    pm.expect(r.amountDifference).to.eql(0);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/reconciliations/{{runId}}/results?category=MISMATCHED",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "reconciliations", "{{runId}}", "results"],
+              "query": [{ "key": "category", "value": "MISMATCHED" }]
+            },
+            "description": "Prova duas regras: a duplicata (vale a primeira linha, `duplicateCount` = 1) e o REVERSED (participa da reconciliação e diverge de um interno `COMPLETED`)."
+          }
+        },
+        {
+          "name": "Resultados: MATCHED (tolerância de 0,01)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var body = pm.response.json();",
+                  "function byId(id) {",
+                  "    return body.content.filter(function (r) { return r.transactionId === id; })[0];",
+                  "}",
+                  "",
+                  "pm.test(\"13 transações conciliadas\", function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(body.totalElements).to.eql(13);",
+                  "});",
+                  "pm.test(\"diferença de exatamente 0,01 ainda é MATCHED\", function () {",
+                  "    pm.expect(byId(\"e5f6a7b8-c9d0-1234-efab-345678901234\").amountDifference).to.eql(-0.01);",
+                  "    pm.expect(byId(\"b8c9d0e1-f2a3-4567-bcde-678901234567\").amountDifference).to.eql(-0.01);",
+                  "    pm.expect(byId(\"e1f2a3b4-c5d6-7890-efab-901234567890\").amountDifference).to.eql(0.01);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/reconciliations/{{runId}}/results?category=MATCHED",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "reconciliations", "{{runId}}", "results"],
+              "query": [{ "key": "category", "value": "MATCHED" }]
+            },
+            "description": "Três transações diferem em exatamente R$ 0,01 e continuam MATCHED: a tolerância é inclusiva."
+          }
+        },
+        {
+          "name": "Resultados: UNRECONCILED_INTERNAL (janela de 7 dias)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var body = pm.response.json();",
+                  "pm.test(\"5 internas da janela sem correspondente no CSV\", function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(body.totalElements).to.eql(5);",
+                  "});",
+                  "pm.test(\"só o lado interno preenchido\", function () {",
+                  "    body.content.forEach(function (r) {",
+                  "        pm.expect(r.processorAmount).to.eql(null);",
+                  "        pm.expect(r.internalAmount).to.be.a(\"number\");",
+                  "    });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/reconciliations/{{runId}}/results?category=UNRECONCILED_INTERNAL",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "reconciliations", "{{runId}}", "results"],
+              "query": [{ "key": "category", "value": "UNRECONCILED_INTERNAL" }]
+            },
+            "description": "Transações internas criadas em `[referenceDate − 7 dias, referenceDate]` que não vieram no arquivo do processador."
+          }
+        },
+        {
+          "name": "Resultados: filtro por merchant",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var body = pm.response.json();",
+                  "pm.test(\"7 transações do MERCH_002\", function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(body.totalElements).to.eql(7);",
+                  "    body.content.forEach(function (r) { pm.expect(r.merchantId).to.eql(\"MERCH_002\"); });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/reconciliations/{{runId}}/results?merchantId=MERCH_002",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "reconciliations", "{{runId}}", "results"],
+              "query": [{ "key": "merchantId", "value": "MERCH_002" }]
+            }
+          }
+        },
+        {
+          "name": "Resultados: categoria e merchant combinados",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var body = pm.response.json();",
+                  "pm.test(\"só a b4c5\", function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(body.totalElements).to.eql(1);",
+                  "    pm.expect(body.content[0].transactionId).to.eql(\"b4c5d6e7-f8a9-0123-bcde-234567890bcd\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/reconciliations/{{runId}}/results?category=MISMATCHED&merchantId=MERCH_002",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "reconciliations", "{{runId}}", "results"],
+              "query": [
+                { "key": "category", "value": "MISMATCHED" },
+                { "key": "merchantId", "value": "MERCH_002" }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Resultados: paginação",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var body = pm.response.json();",
+                  "pm.test(\"20 resultados em 4 páginas de 5\", function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(body.totalElements).to.eql(20);",
+                  "    pm.expect(body.totalPages).to.eql(4);",
+                  "    pm.expect(body.page).to.eql(1);",
+                  "    pm.expect(body.content.length).to.eql(5);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/reconciliations/{{runId}}/results?page=1&size=5",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "reconciliations", "{{runId}}", "results"],
+              "query": [
+                { "key": "page", "value": "1" },
+                { "key": "size", "value": "5" }
+              ]
+            },
+            "description": "Sem filtro, a segunda página (`page=1`) de 5 itens."
+          }
+        }
+      ]
+    },
+    {
+      "name": "2. Linhas inválidas",
+      "description": "Um arquivo com 5 linhas: 1 válida que casa com o seed, 3 inválidas (valor, data e status) e 1 que não existe do lado interno. As inválidas são registradas e o restante do arquivo é processado.",
+      "item": [
+        {
+          "name": "Upload com linhas inválidas",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set(\"pollAttempts\", \"0\");",
+                  "pm.test(\"202: o arquivo é aceito apesar das linhas ruins\", function () {",
+                  "    pm.response.to.have.status(202);",
+                  "});",
+                  "if (pm.response.code === 202) {",
+                  "    pm.collectionVariables.set(\"invalidRowsRunId\", pm.response.json().id);",
+                  "} else {",
+                  "    pm.collectionVariables.unset(\"invalidRowsRunId\");",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/v1/reconciliations",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                { "key": "file", "type": "file", "src": "postman/files/linhas-invalidas.csv" },
+                { "key": "referenceDate", "type": "text", "value": "{{referenceDate}}" }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Status do run com linhas inválidas",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var body = pm.response.json();",
+                  "var attempts = Number(pm.collectionVariables.get(\"pollAttempts\") || 0);",
+                  "",
+                  "if (body.status === \"RUNNING\" && attempts < 30) {",
+                  "    pm.collectionVariables.set(\"pollAttempts\", String(attempts + 1));",
+                  "    postman.setNextRequest(pm.info.requestName);",
+                  "    setTimeout(function () {}, 500);",
+                  "} else {",
+                  "    pm.collectionVariables.set(\"pollAttempts\", \"0\");",
+                  "    pm.test(\"run COMPLETED mesmo com linhas inválidas\", function () {",
+                  "        pm.response.to.have.status(200);",
+                  "        pm.expect(body.status, \"ainda RUNNING: envie de novo\").to.eql(\"COMPLETED\");",
+                  "    });",
+                  "    pm.test(\"5 linhas lidas, 3 inválidas\", function () {",
+                  "        pm.expect(body.totalRows).to.eql(5);",
+                  "        pm.expect(body.invalidRows).to.eql(3);",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/reconciliations/{{invalidRowsRunId}}"
+          }
+        },
+        {
+          "name": "Resultados: UNRECONCILED_PROCESSOR",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "var body = pm.response.json();",
+                  "pm.test(\"a transação que não existe do lado interno\", function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(body.totalElements).to.eql(1);",
+                  "    pm.expect(body.content[0].transactionId).to.eql(\"tx-nao-existe\");",
+                  "    pm.expect(body.content[0].internalAmount).to.eql(null);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/reconciliations/{{invalidRowsRunId}}/results?category=UNRECONCILED_PROCESSOR",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "reconciliations", "{{invalidRowsRunId}}", "results"],
+              "query": [{ "key": "category", "value": "UNRECONCILED_PROCESSOR" }]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "3. Erros",
+      "description": "Cada validação da API e a resposta em Problem Details (RFC 9457): `Content-Type: application/problem+json` com `title`, `status` e `detail`.",
+      "item": [
+        {
+          "name": "400: referenceDate ausente",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"400 em Problem Details\", function () {",
+                  "    pm.response.to.have.status(400);",
+                  "    pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/problem+json\");",
+                  "});",
+                  "pm.test(\"detail explica o erro\", function () {",
+                  "    pm.expect(pm.response.json().detail).to.eql(\"referenceDate is required (format YYYY-MM-DD)\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/v1/reconciliations",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                { "key": "file", "type": "file", "src": "docs/sample-files/settlement-example.csv" }
+              ]
+            }
+          }
+        },
+        {
+          "name": "400: referenceDate malformada",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"400 em Problem Details\", function () {",
+                  "    pm.response.to.have.status(400);",
+                  "    pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/problem+json\");",
+                  "});",
+                  "pm.test(\"detail explica o erro\", function () {",
+                  "    pm.expect(pm.response.json().detail).to.include(\"is not a valid ISO-8601 date\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/v1/reconciliations",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                { "key": "file", "type": "file", "src": "docs/sample-files/settlement-example.csv" },
+                { "key": "referenceDate", "type": "text", "value": "15/03/2025" }
+              ]
+            }
+          }
+        },
+        {
+          "name": "400: referenceDate no futuro",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"400 em Problem Details\", function () {",
+                  "    pm.response.to.have.status(400);",
+                  "    pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/problem+json\");",
+                  "});",
+                  "pm.test(\"detail explica o erro\", function () {",
+                  "    pm.expect(pm.response.json().detail).to.include(\"is in the future\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/v1/reconciliations",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                { "key": "file", "type": "file", "src": "docs/sample-files/settlement-example.csv" },
+                { "key": "referenceDate", "type": "text", "value": "2099-01-01" }
+              ]
+            }
+          }
+        },
+        {
+          "name": "400: referenceDate com mais de 90 dias",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"400 em Problem Details\", function () {",
+                  "    pm.response.to.have.status(400);",
+                  "    pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/problem+json\");",
+                  "});",
+                  "pm.test(\"detail explica o erro\", function () {",
+                  "    pm.expect(pm.response.json().detail).to.include(\"is older than 90 days\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/v1/reconciliations",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                { "key": "file", "type": "file", "src": "docs/sample-files/settlement-example.csv" },
+                { "key": "referenceDate", "type": "text", "value": "2024-01-01" }
+              ]
+            }
+          }
+        },
+        {
+          "name": "400: sem arquivo",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"400 em Problem Details\", function () {",
+                  "    pm.response.to.have.status(400);",
+                  "    pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/problem+json\");",
+                  "});",
+                  "pm.test(\"detail explica o erro\", function () {",
+                  "    pm.expect(pm.response.json().detail).to.eql(\"Part 'file' is required and must not be empty\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/v1/reconciliations",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                { "key": "referenceDate", "type": "text", "value": "{{referenceDate}}" }
+              ]
+            }
+          }
+        },
+        {
+          "name": "400: arquivo vazio",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"400 em Problem Details\", function () {",
+                  "    pm.response.to.have.status(400);",
+                  "    pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/problem+json\");",
+                  "});",
+                  "pm.test(\"detail explica o erro\", function () {",
+                  "    pm.expect(pm.response.json().detail).to.eql(\"Part 'file' is required and must not be empty\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/v1/reconciliations",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                { "key": "file", "type": "file", "src": "postman/files/vazio.csv" },
+                { "key": "referenceDate", "type": "text", "value": "{{referenceDate}}" }
+              ]
+            }
+          }
+        },
+        {
+          "name": "400: header do CSV inválido",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"400 em Problem Details\", function () {",
+                  "    pm.response.to.have.status(400);",
+                  "    pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/problem+json\");",
+                  "});",
+                  "pm.test(\"detail lista as colunas que faltam\", function () {",
+                  "    pm.expect(pm.response.json().detail).to.include(\"Settlement file header is missing columns\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "url": "{{baseUrl}}/api/v1/reconciliations",
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                { "key": "file", "type": "file", "src": "postman/files/header-invalido.csv" },
+                { "key": "referenceDate", "type": "text", "value": "{{referenceDate}}" }
+              ]
+            }
+          }
+        },
+        {
+          "name": "415: upload sem multipart",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"415 Unsupported Media Type\", function () {",
+                  "    pm.response.to.have.status(415);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "url": "{{baseUrl}}/api/v1/reconciliations",
+            "body": {
+              "mode": "raw",
+              "raw": "{\"referenceDate\": \"2025-03-15\"}"
+            }
+          }
+        },
+        {
+          "name": "400: runId que não é UUID",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"400 em Problem Details\", function () {",
+                  "    pm.response.to.have.status(400);",
+                  "    pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/problem+json\");",
+                  "});",
+                  "pm.test(\"detail explica o erro\", function () {",
+                  "    pm.expect(pm.response.json().detail).to.eql(\"Invalid value 'abc' for parameter 'runId'\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/reconciliations/abc"
+          }
+        },
+        {
+          "name": "404: run inexistente",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"404 em Problem Details\", function () {",
+                  "    pm.response.to.have.status(404);",
+                  "    pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/problem+json\");",
+                  "});",
+                  "pm.test(\"detail explica o erro\", function () {",
+                  "    pm.expect(pm.response.json().detail).to.eql(\"Reconciliation run 00000000-0000-0000-0000-000000000000 not found\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/v1/reconciliations/00000000-0000-0000-0000-000000000000"
+          }
+        },
+        {
+          "name": "400: categoria inexistente",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"400 em Problem Details\", function () {",
+                  "    pm.response.to.have.status(400);",
+                  "    pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/problem+json\");",
+                  "});",
+                  "pm.test(\"detail explica o erro\", function () {",
+                  "    pm.expect(pm.response.json().detail).to.eql(\"Invalid value 'XPTO' for parameter 'category'\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/reconciliations/{{runId}}/results?category=XPTO",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "reconciliations", "{{runId}}", "results"],
+              "query": [{ "key": "category", "value": "XPTO" }]
+            }
+          }
+        },
+        {
+          "name": "400: paginação inválida",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test(\"400 em Problem Details\", function () {",
+                  "    pm.response.to.have.status(400);",
+                  "    pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/problem+json\");",
+                  "});",
+                  "pm.test(\"detail explica o erro\", function () {",
+                  "    pm.expect(pm.response.json().detail).to.eql(\"page must be >= 0 and size between 1 and 500\");",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/reconciliations?size=501",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "reconciliations"],
+              "query": [{ "key": "size", "value": "501" }]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

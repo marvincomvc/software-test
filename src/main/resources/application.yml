@@ -1,0 +1,39 @@
+spring:
+  application:
+    name: settlement-reconciliation
+  datasource:
+    url: jdbc:postgresql://localhost:5432/settlement_db?reWriteBatchedInserts=true
+    username: app
+    password: app
+  liquibase:
+    change-log: classpath:db/changelog/db.changelog-master.yaml
+  servlet:
+    multipart:
+      max-file-size: 200MB
+      max-request-size: 200MB
+  mvc:
+    problemdetails:
+      enabled: true
+
+reconciliation:
+  tolerance: 0.01
+  window-days: 7
+  max-reference-date-age-days: 90
+  chunk-size: 5000
+  alert-threshold-percent: 5.0
+  async: true
+  seed:
+    enabled: true
+  clock:
+    fixed-date:
+
+logging:
+  level:
+    root: INFO
+    br.com.marvin.api: INFO
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
