@@ -1,0 +1,7 @@
+databaseChangeLog:
+  - include:
+      file: changes/001-create-internal-transaction.sql
+      relativeToChangelogFile: true
+  - include:
+      file: changes/002-create-reconciliation-tables.sql
+      relativeToChangelogFile: true
